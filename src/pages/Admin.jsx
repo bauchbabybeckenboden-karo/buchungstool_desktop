@@ -5,6 +5,7 @@ import { supabase } from '../supabase.js'
 import CourseCard from '../components/CourseCard.jsx'
 import { useImportCandidates, ImportCandidateCard } from '../components/ImportPanel.jsx'
 import PaketPanel from '../components/PaketPanel.jsx'
+import { starteKursabfrageAbgleich, beschreibeAenderung } from '../kursabfrageSync.js'
 
 // Datum, nach dem ein Kurs chronologisch einsortiert wird - der erste
 // bekannte Einzeltermin, sonst das Start-Datum. Kurse ganz ohne Datum
@@ -33,6 +34,9 @@ export default function Admin() {
   // auf-/zuzuklappen. Standard (Wunsch Karo, 19.11.2026): beim Öffnen sind alle Kurse eingeklappt.
   const [alleEingeklappt, setAlleEingeklappt] = useState(true)
   const [kursOverrides, setKursOverrides] = useState({})
+  // Knopf "Jetzt aktualisieren": Abgleich mit der Kursabfrage (läuft auf dem Server)
+  const [abgleichLaeuft, setAbgleichLaeuft] = useState(false)
+  const [abgleichErgebnis, setAbgleichErgebnis] = useState(null)
 
   useEffect(() => {
     loadCourses()
@@ -53,6 +57,19 @@ export default function Admin() {
       setLoadError(null)
     }
     setLoading(false)
+  }
+
+  async function jetztAktualisieren() {
+    setAbgleichLaeuft(true)
+    setAbgleichErgebnis(null)
+    try {
+      const res = await starteKursabfrageAbgleich({ dryRun: false })
+      setAbgleichErgebnis(res)
+      await loadCourses()
+    } catch (e) {
+      setAbgleichErgebnis({ ok: false, fehler: e.message })
+    }
+    setAbgleichLaeuft(false)
   }
 
   function updateCourseLocal(id, changes) {
@@ -193,6 +210,40 @@ export default function Admin() {
       {loadError && <p className={styles.hint}>Kurse konnten nicht geladen werden: {loadError}</p>}
       {importLoading && <p className={styles.hint}>Lade Kursabfrage-Kandidaten …</p>}
       {importError && <p className={styles.hint}>Kursabfrage konnte nicht geladen werden: {importError}</p>}
+
+      <div className={styles.hint}>
+        <button type="button" className={styles.collapseAllButton} onClick={jetztAktualisieren} disabled={abgleichLaeuft}>
+          {abgleichLaeuft ? 'Aktualisiere …' : 'Jetzt aktualisieren (Abgleich mit Kursabfrage)'}
+        </button>
+        {abgleichErgebnis && (
+          <div style={{ fontSize: '13px', marginTop: '6px' }}>
+            {typeof abgleichErgebnis.fehler === 'string' && <div>Fehler: {abgleichErgebnis.fehler}</div>}
+            {abgleichErgebnis.geprueft !== undefined && (
+              <div>
+                {abgleichErgebnis.geschrieben > 0
+                  ? `${abgleichErgebnis.geschrieben} Kurs(e) aktualisiert:`
+                  : 'Alles aktuell, nichts zu ändern.'}
+              </div>
+            )}
+            {(abgleichErgebnis.aenderungen || []).map((a) => (
+              <div key={a.id}>
+                {a.name}: {beschreibeAenderung(a)}
+              </div>
+            ))}
+            {(abgleichErgebnis.hinweise || []).map((h, i) => (
+              <div key={'h' + i} style={{ opacity: 0.75 }}>
+                Hinweis {(h.name || '').trim()}: {h.hinweis}
+              </div>
+            ))}
+            {Array.isArray(abgleichErgebnis.fehler) &&
+              abgleichErgebnis.fehler.map((f, i) => (
+                <div key={'f' + i}>
+                  Fehler {f.name}: {f.fehler}
+                </div>
+              ))}
+          </div>
+        )}
+      </div>
 
       <PaketPanel />
 

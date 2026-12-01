@@ -7,6 +7,11 @@
 // Gleiche Logik wie beim Anlegen (ImportPanel) und beim Knopf
 // "Mit Kursabfrage abgleichen" (KursabfrageAbgleich.jsx):
 // - Zuordnung ueber kurse.source_gruppen_key = "<gruppenId>_<startdatum>".
+//   Die Gruppe wird ueber die gruppenId gefunden, der Durchlauf ueber den
+//   Start - und zwar auch dann, wenn sich der Start verschoben hat
+//   (Wochentag geaendert, Kursstart verlegt): dann gilt der naechstgelegene
+//   freie Durchlauf (ordneDurchlaufZu in importParser.js), und der Schluessel
+//   wird auf den neuen Start nachgezogen.
 // - Ein Kurs-Durchlauf geht vom Startdatum bis zur Notiz "letzte Kursstunde"
 //   (bbb_notizen_v2). Termine = alle Termine der Gruppe in diesem Zeitraum,
 //   ohne die gestrichenen (bbb_removed_v2).
@@ -16,7 +21,8 @@
 // - Online-Partner (Ziel von online_partner_id) uebernehmen Termine, Uhrzeit
 //   und Ausfaelle ihres Praesenzkurses, auch ohne eigenen source_gruppen_key.
 //
-// Terminzahl, Start, Ende und Preis werden NICHT gesetzt: das macht der
+// Geschrieben werden nur termin_daten, uhrzeit, ausgefallen_daten und ggf.
+// source_gruppen_key. Terminzahl, Start, Ende und Preis werden NICHT gesetzt: das macht der
 // Supabase-Trigger kurse_abgeleitete_felder, sobald sich termin_daten aendert.
 // Der Preis in der Vorschau wird mit derselben Formel (pricing.js) gerechnet.
 //
@@ -26,7 +32,7 @@
 //   unveraendert (nur Hinweis).
 // - Buchungen werden nie angefasst.
 
-import { ermittleDurchlaeufe, echteTermineFuerDurchlauf } from "../../../src/importParser.js";
+import { ermittleDurchlaeufe, echteTermineFuerDurchlauf, ordneDurchlaufZu } from "../../../src/importParser.js";
 import { calculatePreis } from "../../../src/pricing.js";
 
 const DATUM_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -68,7 +74,8 @@ function istBeendet(kurs, heute) {
 }
 
 // Soll-Werte fuer einen Kurs mit source_gruppen_key.
-function sollAusKursabfrage(kurs, quelle, hinweise, heute) {
+// belegt: Map gruppenId -> Set der Starts, die schon zu anderen Kursen gehoeren.
+function sollAusKursabfrage(kurs, quelle, hinweise, heute, belegt) {
   const teile = zerlegeKey(kurs.source_gruppen_key);
   if (!teile) {
     hinweise.push({ kurs: kurs.id, name: kurs.name, hinweis: "source_gruppen_key hat kein gueltiges Format" });
@@ -85,11 +92,30 @@ function sollAusKursabfrage(kurs, quelle, hinweise, heute) {
     uhrzeit: null, // wird unten anhand der Termine bestimmt
     ausgefallen_daten: gestrichen,
     termin_daten: null, // null = Termine nicht aendern
+    source_gruppen_key: null, // nur gesetzt, wenn sich der Start verschoben hat
   };
 
-  const durchlauf = ermittleDurchlaeufe(gruppe, teile.gid, quelle.notizen).find((d) => d.start === teile.start);
+  const belegteStarts = new Set(belegt.get(teile.gid) || []);
+  belegteStarts.delete(teile.start);
+  const zuordnung = ordneDurchlaufZu(
+    ermittleDurchlaeufe(gruppe, teile.gid, quelle.notizen),
+    teile.start,
+    belegteStarts
+  );
+  const durchlauf = zuordnung.durchlauf;
+  if (!durchlauf) {
+    hinweise.push({ kurs: kurs.id, name: kurs.name, hinweis: zuordnung.grund + " - Termine bleiben unveraendert" });
+  } else if (zuordnung.verschoben) {
+    soll.source_gruppen_key = `${teile.gid}_${durchlauf.start}`;
+    // Dieser Durchlauf gehoert ab jetzt zu diesem Kurs
+    const set = belegt.get(teile.gid) || new Set();
+    set.add(durchlauf.start);
+    belegt.set(teile.gid, set);
+  }
   const termine = echteTermineFuerDurchlauf(gruppe, durchlauf, gestrichen);
-  if (!termine) {
+  if (!durchlauf) {
+    // Hinweis steht schon oben
+  } else if (!termine) {
     hinweise.push({ kurs: kurs.id, name: kurs.name, hinweis: 'Notiz "letzte Kursstunde" fehlt - Termine bleiben unveraendert' });
   } else if (termine.length === 0) {
     hinweise.push({ kurs: kurs.id, name: kurs.name, hinweis: "Keine Termine im Zeitraum - Termine bleiben unveraendert" });
@@ -113,6 +139,13 @@ function sollAusKursabfrage(kurs, quelle, hinweise, heute) {
 function aenderungen(kurs, soll) {
   const update = {};
   const anzeige = {};
+  if (soll.source_gruppen_key && kurs.source_gruppen_key !== soll.source_gruppen_key) {
+    update.source_gruppen_key = soll.source_gruppen_key;
+    anzeige.zuordnung = {
+      alt: zerlegeKey(kurs.source_gruppen_key)?.start || kurs.source_gruppen_key,
+      neu: zerlegeKey(soll.source_gruppen_key).start,
+    };
+  }
   if (soll.termin_daten && !gleicheListe(kurs.termin_daten, soll.termin_daten)) {
     update.termin_daten = soll.termin_daten;
     const alt = liste(kurs.termin_daten);
@@ -152,10 +185,24 @@ export function berechneAbgleich(kurse, quelle, heute = heuteISOBerlin()) {
   const hinweise = [];
   const sollProKurs = new Map();
 
-  // 1) Kurse mit eigenem source_gruppen_key
+  // Starts, die schon fest zu einem Kurs gehoeren (alle Kurse, auch beendete),
+  // damit ein verschobener Kurs nie den Durchlauf eines anderen Kurses bekommt.
+  const belegt = new Map();
   for (const kurs of kurse) {
-    if (!kurs.source_gruppen_key || istBeendet(kurs, heute)) continue;
-    const soll = sollAusKursabfrage(kurs, quelle, hinweise, heute);
+    const t = zerlegeKey(kurs.source_gruppen_key);
+    if (!t) continue;
+    const set = belegt.get(t.gid) || new Set();
+    set.add(t.start);
+    belegt.set(t.gid, set);
+  }
+
+  // 1) Kurse mit eigenem source_gruppen_key. Ein verschobener Kurs bekommt
+  //    nur einen Durchlauf, der noch zu keinem anderen Kurs gehoert.
+  const mitKey = kurse
+    .filter((k) => k.source_gruppen_key && !istBeendet(k, heute))
+    .sort((a, b) => (a.start_datum || "").localeCompare(b.start_datum || ""));
+  for (const kurs of mitKey) {
+    const soll = sollAusKursabfrage(kurs, quelle, hinweise, heute, belegt);
     if (soll) sollProKurs.set(kurs.id, soll);
   }
 
@@ -177,7 +224,13 @@ export function berechneAbgleich(kurse, quelle, heute = heuteISOBerlin()) {
       hinweise.push({ kurs: partner.id, name: partner.name, hinweis: "Online-Kurs ist mehreren Praesenzkursen zugeordnet - nicht geaendert" });
       continue;
     }
-    sollProKurs.set(partner.id, { ...sollProKurs.get(kandidaten[0].id), partnerVon: kandidaten[0].id });
+    // Termine, Uhrzeit und Ausfaelle wie beim Praesenzkurs; der Schluessel
+    // bleibt beim Praesenzkurs (Online-Partner haben keinen eigenen).
+    sollProKurs.set(partner.id, {
+      ...sollProKurs.get(kandidaten[0].id),
+      source_gruppen_key: null,
+      partnerVon: kandidaten[0].id,
+    });
   }
 
   // 3) Unterschiede ermitteln

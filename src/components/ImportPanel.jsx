@@ -9,6 +9,7 @@ import {
   datesForTermine,
   ermittleDurchlaeufe,
   echteTermineFuerDurchlauf,
+  ordneDurchlaufZu,
 } from '../importParser.js'
 import { calculatePreis } from '../pricing.js'
 
@@ -78,6 +79,18 @@ export function useImportCandidates(onImported) {
         })
 
         const durchlaeufe = ermittleDurchlaeufe(gruppe, groupId, notizen)
+
+        // Hat sich ein Kursstart in der Kursabfrage verschoben (z. B. Wochentag
+        // geändert), passt der Schlüssel noch nicht. Der Durchlauf gehört dann
+        // trotzdem schon zu diesem Kurs und darf nicht als neuer Kurs erscheinen
+        // (gleiche Zuordnung wie beim automatischen Abgleich).
+        Array.from(importierteStarts).forEach((start) => {
+          const andere = new Set(importierteStarts)
+          andere.delete(start)
+          const { durchlauf } = ordneDurchlaufZu(durchlaeufe, start, andere)
+          if (durchlauf) importierteStarts.add(durchlauf.start)
+        })
+
         const removedForGruppe = (removed || {})[groupId] || []
 
         // ALLE noch nicht importierten, vollständig markierten Durchläufe

@@ -90,6 +90,40 @@ export function ermittleDurchlaeufe(gruppe, gruppenId, notizen) {
   })
 }
 
+// Ordnet einem Kurs (source_gruppen_key = "<gruppenId>_<start>") seinen
+// Durchlauf in der Kursabfrage zu - auch wenn sich der Start inzwischen
+// verschoben hat (z. B. Wochentag Montag -> Dienstag, oder Kursstart eine
+// Woche später):
+// 1. Gibt es einen Durchlauf mit genau diesem Start, ist es dieser.
+// 2. Sonst der Durchlauf mit dem nächstgelegenen Start (höchstens
+//    MAX_VERSCHIEBUNG_TAGE entfernt), der nicht schon zu einem anderen Kurs
+//    gehört (belegteStarts). Bei Gleichstand wird nichts zugeordnet.
+// Rückgabe: { durchlauf, verschoben } oder { durchlauf: null, grund }.
+export const MAX_VERSCHIEBUNG_TAGE = 21
+
+function tageZwischen(a, b) {
+  return Math.round((Date.parse(a + 'T12:00:00Z') - Date.parse(b + 'T12:00:00Z')) / 86400000)
+}
+
+export function ordneDurchlaufZu(durchlaeufe, start, belegteStarts = new Set()) {
+  const genau = durchlaeufe.find((d) => d.start === start)
+  if (genau) return { durchlauf: genau, verschoben: false }
+
+  const kandidaten = durchlaeufe
+    .filter((d) => !belegteStarts.has(d.start))
+    .map((d) => ({ d, abstand: Math.abs(tageZwischen(d.start, start)) }))
+    .filter((k) => k.abstand <= MAX_VERSCHIEBUNG_TAGE)
+    .sort((a, b) => a.abstand - b.abstand)
+
+  if (kandidaten.length === 0) {
+    return { durchlauf: null, grund: 'Kein passender Durchlauf in der Kursabfrage (Start ' + start + ')' }
+  }
+  if (kandidaten.length > 1 && kandidaten[0].abstand === kandidaten[1].abstand) {
+    return { durchlauf: null, grund: 'Zwei Durchläufe kommen in Frage - bitte Notizen in der Kursabfrage prüfen' }
+  }
+  return { durchlauf: kandidaten[0].d, verschoben: true }
+}
+
 // Liefert die echten Einzeltermine eines Durchlaufs: alle Termine der
 // Gruppe zwischen Start und Ende, abzüglich manuell entfernter Pausentermine
 // (bbb_removed_v2). Gibt null zurück, solange kein Ende markiert ist -
