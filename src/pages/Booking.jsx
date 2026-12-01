@@ -287,8 +287,9 @@ function AnsichtLink({ text, hinweis, ziel }) {
   )
 }
 
-// Button unter jedem Kurs: online dabei sein (Anmeldung wie jede andere, auf den Online-Partnerkurs)
-function OnlineBox({ spotsLeft, selected, onSelect }) {
+// Button unter jeder Kurs-Kachel (auch Kombi- und PLUS-Kacheln): online dabei sein
+// (Anmeldung wie jede andere, auf den Online-Partnerkurs bzw. beide Online-Partner)
+function OnlineBox({ spotsLeft, selected, onSelect, zusatz }) {
   const voll = spotsLeft !== null && spotsLeft <= 0
   const status = voll
     ? 'Online ausgebucht'
@@ -303,7 +304,7 @@ function OnlineBox({ spotsLeft, selected, onSelect }) {
       <i className={`ti ti-device-laptop ${styles.termineIcon}`} />
       <div className={styles.termineTextGroup}>
         <p className={`${styles.termineText} ${styles.termineTextBold}`}>Ich möchte online dabei sein</p>
-        <p className={styles.termineText}>{status}</p>
+        <p className={styles.termineText}>{zusatz ? `${zusatz} · ${status}` : status}</p>
       </div>
       {!voll && <i className={`ti ti-arrow-right ${styles.termineArrow}`} />}
     </div>
@@ -711,9 +712,11 @@ export default function Booking() {
     return () => { active = false }
   }, [])
 
-  // Online-Partnerkurse der Kurse dieser Seite nachladen (für den Button "online dabei sein")
+  // Online-Partnerkurse nachladen (für den Button "online dabei sein"): von den
+  // Kursen dieser Seite UND von den Kombi-Partnerkursen (z.B. Mamafit Freitags),
+  // damit es auch unter jeder Kombi-Kachel die Online-Variante gibt.
   useEffect(() => {
-    const ids = [...new Set(courses.filter((c) => !c.ist_online && c.online_partner_id).map((c) => c.online_partner_id))]
+    const ids = [...new Set([...courses, ...Object.values(partnerMap)].filter((c) => !c.ist_online && c.online_partner_id).map((c) => c.online_partner_id))]
     if (vorabKursId || ids.length === 0) { setOnlineMap({}); return }
     let active = true
     supabase.from('kurse').select('*').in('id', ids).then(({ data }) => {
@@ -723,7 +726,7 @@ export default function Booking() {
       setOnlineMap(map)
     })
     return () => { active = false }
-  }, [courses, vorabKursId])
+  }, [courses, partnerMap, vorabKursId])
 
   // Partnerkurse von Kombikursen (z.B. Mamafit zu einem Körpermitte-Kurs)
   // nachladen - sie liegen nicht zwingend in der oben geladenen Liste.
@@ -773,7 +776,11 @@ export default function Booking() {
   // Bei einem Kurs mit Partnerkurs gibt es zwei Kacheln: "nur dieser Kurs" (Einzelpreis)
   // und die Kombi mit Partnerkurs. soloModus merkt sich, welche gewählt ist.
   const istSolo = !partnerSel && partnerListeVon(selectedCourse).length > 0
-  const selectedPartner = partnerSel ? partnerListeVon(selectedCourse).find((x) => x.id === partnerSel) || null : null
+  // Online-Kombi: Online-Partner des Kurses + Online-Partner des Kombi-Partnerkurses
+  // (beide nicht "sichtbar", daher nicht in partnerMap, sondern in onlineMap).
+  const selectedPartner = partnerSel
+    ? partnerListeVon(selectedCourse).find((x) => x.id === partnerSel) || (onlineMap[selectedId] && onlineMap[partnerSel]) || null
+    : null
   const selectedPaket = pakete.find((p) => p.id === selectedPaketId)
 
   // Effektiver (ggf. rabattierter und/oder reduzierter) Preis für die aktuelle
@@ -1318,29 +1325,45 @@ export default function Booking() {
               />
               )}
               {selectedId === c.id && !partnerSel && anmeldeFormular}
-              {!(kombiGetrennt && kombiAnsicht) && !c.ist_online && onlineMap[c.online_partner_id] && (
+              {!(kombiGetrennt && kombiAnsicht && ps.length > 0) && !c.ist_online && onlineMap[c.online_partner_id] && (
                 <Fragment>
                   <OnlineBox
                     spotsLeft={platzFrei(onlineMap[c.online_partner_id])}
-                    selected={selectedId === c.online_partner_id}
+                    selected={selectedId === c.online_partner_id && !partnerSel}
                     onSelect={() => waehleKurs(c.online_partner_id, '')}
                   />
-                  {selectedId === c.online_partner_id && anmeldeFormular}
+                  {selectedId === c.online_partner_id && !partnerSel && anmeldeFormular}
                 </Fragment>
               )}
-              {(!kombiGetrennt || kombiAnsicht) && ps.map((p) => (
-                <Fragment key={p.id}>
-                  <TerminBox
-                    course={c}
-                    partner={p}
-                    label={wochentagVonKurs(c)}
-                    spotsLeft={spotsLeftFuer(c, p)}
-                    selected={selectedId === c.id && partnerSel === p.id}
-                    onSelect={() => waehleKurs(c.id, p.id)}
-                  />
-                  {selectedId === c.id && partnerSel === p.id && anmeldeFormular}
-                </Fragment>
-              ))}
+              {(!kombiGetrennt || kombiAnsicht) && ps.map((p) => {
+                // Online-Variante der Kombi: beide Online-Partner zusammen
+                const oc = !c.ist_online ? onlineMap[c.online_partner_id] : null
+                const op = oc && !p.ist_online ? onlineMap[p.online_partner_id] : null
+                return (
+                  <Fragment key={p.id}>
+                    <TerminBox
+                      course={c}
+                      partner={p}
+                      label={wochentagVonKurs(c)}
+                      spotsLeft={spotsLeftFuer(c, p)}
+                      selected={selectedId === c.id && partnerSel === p.id}
+                      onSelect={() => waehleKurs(c.id, p.id)}
+                    />
+                    {selectedId === c.id && partnerSel === p.id && anmeldeFormular}
+                    {oc && op && (
+                      <Fragment>
+                        <OnlineBox
+                          zusatz={`Kombi mit ${getCourseTypeBySlug(p.course_type)?.label || p.course_type}`}
+                          spotsLeft={spotsLeftFuer(oc, op)}
+                          selected={selectedId === oc.id && partnerSel === op.id}
+                          onSelect={() => waehleKurs(oc.id, op.id)}
+                        />
+                        {selectedId === oc.id && partnerSel === op.id && anmeldeFormular}
+                      </Fragment>
+                    )}
+                  </Fragment>
+                )
+              })}
             </Fragment>
           )
         })}
@@ -1355,6 +1378,16 @@ export default function Booking() {
               onSelect={(id) => waehleKurs(id, '')}
             />
             {selectedId === c.id && anmeldeFormular}
+            {!c.ist_online && onlineMap[c.online_partner_id] && (
+              <Fragment>
+                <OnlineBox
+                  spotsLeft={platzFrei(onlineMap[c.online_partner_id])}
+                  selected={selectedId === c.online_partner_id && !partnerSel}
+                  onSelect={() => waehleKurs(c.online_partner_id, '')}
+                />
+                {selectedId === c.online_partner_id && !partnerSel && anmeldeFormular}
+              </Fragment>
+            )}
           </Fragment>
         ))}
         {pakete.map((p) => (
