@@ -137,3 +137,61 @@ export function reduzierterPreis(basisPreis, ...courses) {
   const offen = courses.reduce((summe, course) => summe + offeneTermine(course), 0)
   return Math.min(Number(basisPreis), offen * QUEREINSTIEG_PREIS_PRO_STUNDE)
 }
+
+// Rabattcodes (Stand 20.12.2026, Vorgabe Karo):
+// - Gilt nur für ganze Kurse (auch beim Quereinstieg), nie für Einzelstunden.
+//   Ob ein Code gültig ist, entscheidet ausschließlich die Datenbank
+//   (Trigger buchungen_rabatt_pruefen). Hier wird nur gerechnet.
+// - Prozent auf den Preis, auf volle Euro ABgerundet (zugunsten der Teilnehmerin).
+// - Nicht mit Kombi-Rabatt (10 €) bzw. Paketpreis kombinierbar: Es gilt der
+//   für die Teilnehmerin günstigere Preis.
+//   preisOhneCode   = was sie ohne Code zahlen würde (inkl. Kombi-/Paketrabatt)
+//   basisFuerCode   = worauf der Code gerechnet wird (Kombi/Paket: Summe der
+//                     Einzelpreise OHNE Kombi-/Paketrabatt, jeweils nach Quereinstieg)
+export function preisNachRabattcode(basisFuerCode, prozent) {
+  const basis = Number(basisFuerCode)
+  const p = Number(prozent)
+  if (!Number.isFinite(basis) || !Number.isFinite(p) || p <= 0) return basis
+  return Math.floor((basis * (100 - p)) / 100)
+}
+
+export function rabattAnwenden({ preisOhneCode, basisFuerCode, prozent }) {
+  const ohne = Number(preisOhneCode)
+  if (!prozent) return { preis: ohne, rabattBetrag: 0, codeAngewendet: false }
+  const mitCode = preisNachRabattcode(basisFuerCode ?? ohne, prozent)
+  if (mitCode < ohne) return { preis: mitCode, rabattBetrag: Math.round((ohne - mitCode) * 100) / 100, codeAngewendet: true }
+  return { preis: ohne, rabattBetrag: 0, codeAngewendet: false }
+}
+
+// Basis für den Code bei einem Kurs-Paket: Summe der beiden Kurspreise
+// (ohne Paketrabatt), nach Quereinstieg-Regel.
+export function codeBasisPaket(kurs1, kurs2) {
+  return reduzierterPreis(effektiverGrundpreis(kurs1) + effektiverGrundpreis(kurs2), kurs1, kurs2)
+}
+
+// Basis für den Code bei einem Kombikurs mit Partnerkurs: beide Teilpreise
+// ohne die 10 € Kombi-Rabatt, nach Quereinstieg-Regel.
+export function codeBasisKombi(kurs, partner) {
+  return reduzierterPreis(einzelPreis(kurs) + einzelPreis(partner), kurs, partner)
+}
+
+// Basis für den Code bei einem Einzelkurs. Ein Kurs mit Zusatz-Kursart
+// (zusatz_course_types) hat die 10 € Kombi-Rabatt schon im Preis - dafür
+// wird der Code auf den Preis OHNE diese 10 € gerechnet.
+// solo = "nur dieser Kurs" bei einem Kurs mit Partnerkurs.
+export function codeBasisEinzel(kurs, solo = false) {
+  const grund = solo ? einzelPreis(kurs) : effektiverGrundpreis(kurs)
+  const hatKombi = !solo && Array.isArray(kurs.zusatz_course_types) && kurs.zusatz_course_types.length > 0
+  return reduzierterPreis(hatKombi ? grund + 10 : grund, kurs)
+}
+
+// Freundliche Hinweise zum Status aus der Datenbank (rabattcode_pruefen).
+export const RABATT_HINWEISE = {
+  unbekannt: 'Diesen Code kenne ich leider nicht. Du kannst trotzdem ganz normal zum regulären Preis buchen.',
+  inaktiv: 'Dieser Code ist gerade nicht aktiv. Du kannst trotzdem ganz normal zum regulären Preis buchen.',
+  abgelaufen: 'Dieser Code ist leider abgelaufen. Du kannst trotzdem ganz normal zum regulären Preis buchen.',
+  noch_nicht_gueltig: 'Dieser Code gilt noch nicht. Du kannst trotzdem ganz normal zum regulären Preis buchen.',
+  nicht_fuer_kurs: 'Dieser Code gilt leider nicht für diesen Kurs. Du kannst trotzdem ganz normal zum regulären Preis buchen.',
+  einzelstunde: 'Rabattcodes gelten nur für ganze Kurse, nicht für Einzelstunden.',
+  bereits_genutzt: 'Du hast diesen Code in diesem Aktionszeitraum schon genutzt. Du kannst trotzdem ganz normal zum regulären Preis buchen.',
+}

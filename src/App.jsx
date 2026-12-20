@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Routes, Route, Navigate } from 'react-router-dom'
 import Admin from './pages/Admin.jsx'
 import AlleKurse from './pages/AlleKurse.jsx'
+import AchtsamZeit from './pages/AchtsamZeit.jsx'
 import Booking from './pages/Booking.jsx'
 import Login from './pages/Login.jsx'
 import SetNewPassword from './pages/SetNewPassword.jsx'
@@ -34,6 +35,8 @@ export default function App() {
       {/* Allgemeine Übersicht aller Kursarten, z.B. fuer eine eigene "Kurse"-Seite */}
       <Route path="/kurse" element={<AlleKurse />} />
       {/* Wird pro Website-Seite eingebettet, z.B. /kurse/mamafit fuer bauch-baby-beckenboden.de/mamafit/ */}
+      {/* AchtsamZeit: Anfrage für einen Gruppen-Einzeltermin (kein Kurs, siehe AchtsamZeit.jsx) */}
+      <Route path="/kurse/achtsamzeit" element={<AchtsamZeit />} />
       <Route path="/kurse/:courseTypeSlug" element={<Booking />} />
     </Routes>
   )

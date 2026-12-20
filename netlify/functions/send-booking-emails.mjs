@@ -20,7 +20,7 @@
 //   SUPABASE_SERVICE_ROLE_KEY = (vorhanden)
 
 import { createClient } from "@supabase/supabase-js";
-import { reduzierterPreis, effektiverGrundpreis, einzelPreis, kombiPreis } from "../../src/pricing.js";
+import { reduzierterPreis, effektiverGrundpreis, einzelPreis, kombiPreis, rabattAnwenden, codeBasisEinzel, codeBasisKombi, codeBasisPaket, RABATT_HINWEISE } from "../../src/pricing.js";
 
 const RESEND_API_KEY = process.env.RESEND_API_KEY;
 const ADMIN_LOGIN_EMAIL = (process.env.ADMIN_LOGIN_EMAIL || "").trim().toLowerCase();
@@ -60,7 +60,7 @@ const VISITENKARTE_URL = "https://bauch-baby-beckenboden.de/wp-content/uploads/2
 // Kästen mit Mauve-Balken, Footer Mauve.
 // ---------------------------------------------------------------------------
 const LOGO_URL = "https://raw.githubusercontent.com/bauchbabybeckenboden-karo/Logos/main/Clitlogo-creme.png";
-const KURSORT = "Heinrich-Bertelmann-Str. 12, Kassel";
+const KURSORT = "Kassel Wehlheiden";
 
 // Rosa Kasten mit Mauve-Balken links
 function infoBox(inhalt) {
@@ -101,8 +101,8 @@ ${inhalt}
 <tr><td bgcolor="#8B6464" align="center" style="background-color:#8B6464;padding:24px;color:#F3E9E5;">
 <p style="margin:0 0 4px;font-family:Georgia,'Times New Roman',serif;font-size:19px;color:#F3E9E5;">Wunderwerk Frau</p>
 <p style="margin:0 0 6px;font-size:11px;letter-spacing:3px;color:#F3E9E5;">BAUCH · BABY · BECKENBODEN</p>
-<p style="margin:0 0 4px;font-size:12px;color:#F3E9E5;">Karoline Hartwig · Heinrich-Bertelmann-Str. 12 · Kassel</p>
-<a href="https://bauch-baby-beckenboden.de" style="font-size:12px;color:#F3E9E5;">bauch-baby-beckenboden.de</a>
+<p style="margin:0 0 4px;font-size:12px;color:#F3E9E5;">Karoline Hartwig · Kassel Wehlheiden</p>
+<a href="https://wunderwerk-frau.de" style="font-size:12px;color:#F3E9E5;">wunderwerk-frau.de</a>
 </td></tr>
 </table>
 </td></tr></table>`;
@@ -446,6 +446,24 @@ async function bereiteBuchungAuf(zeilen, { preisVorschlag = null, preisVertrauen
     ? { betrag: erste.gutschein_betrag, fotoUrl: erste.gutschein_foto_url || null }
     : null;
 
+  // Rabattcode: gilt nur, wenn die Datenbank ihn bei ALLEN Zeilen dieser
+  // Anmeldung als gültig markiert hat (Trigger buchungen_rabatt_pruefen).
+  const codeEingabe = erste.rabatt_code_eingabe || null;
+  const codeGueltig = zeilen.every((z) => z.rabatt_status === "gueltig" && z.rabatt_code && z.rabatt_code === erste.rabatt_code);
+  const codeProzent = codeGueltig ? Number(erste.rabatt_prozent) : null;
+  // Code-Infos für die Mails. Der Preis wird unten je nach Buchungsart ergänzt.
+  const rabattInfo = (preisOhneCode, basisFuerCode) => {
+    if (!codeEingabe) return { preis: preisOhneCode, rabatt: null };
+    if (!codeGueltig) {
+      return { preis: preisOhneCode, rabatt: { eingabe: codeEingabe, gueltig: false, status: erste.rabatt_status || "unbekannt" } };
+    }
+    const r = rabattAnwenden({ preisOhneCode, basisFuerCode, prozent: codeProzent });
+    return {
+      preis: r.preis,
+      rabatt: { eingabe: codeEingabe, code: erste.rabatt_code, gueltig: true, prozent: codeProzent, angewendet: r.codeAngewendet, betrag: r.rabattBetrag, preisOhneCode },
+    };
+  };
+
   if (zeilen.length === 2) {
     if (erste.paket_id) {
       const { data: paketRow } = await supabaseAdmin.from("kurs_pakete").select("*").eq("id", erste.paket_id).maybeSingle();
@@ -453,16 +471,17 @@ async function bereiteBuchungAuf(zeilen, { preisVorschlag = null, preisVertrauen
       const nachId = Object.fromEntries(kurse.map((k) => [k.id, k]));
       kurse = [nachId[paketRow.kurs_id_1], nachId[paketRow.kurs_id_2]].filter(Boolean);
       if (kurse.length !== 2) throw new Error("Kurse des Pakets passen nicht zur Buchung");
-      const preis = reduzierterPreis(paketRow.preis, kurse[0], kurse[1]);
-      return { art: "paket", ...meta, buchung, gutschein, kurse, paket: { name: paketRow.name, bezeichnung: "Kurs-Paket", preis } };
+      const { preis, rabatt } = rabattInfo(reduzierterPreis(paketRow.preis, kurse[0], kurse[1]), codeBasisPaket(kurse[0], kurse[1]));
+      return { art: "paket", ...meta, buchung, gutschein, rabatt, kurse, paket: { name: paketRow.name, bezeichnung: "Kurs-Paket", preis } };
     }
     kurse = [...kurse].sort((a, b) => (a.start_datum || "").localeCompare(b.start_datum || ""));
-    const preis = reduzierterPreis(kombiPreis(kurse[0], kurse[1]), kurse[0], kurse[1]);
+    const { preis, rabatt } = rabattInfo(reduzierterPreis(kombiPreis(kurse[0], kurse[1]), kurse[0], kurse[1]), codeBasisKombi(kurse[0], kurse[1]));
     return {
       art: "paket",
       ...meta,
       buchung,
       gutschein,
+      rabatt,
       kurse,
       paket: { name: `${kurse[0].name} + ${kurse[1].name}`, bezeichnung: "Kombikurs", preis },
     };
@@ -476,7 +495,51 @@ async function bereiteBuchungAuf(zeilen, { preisVorschlag = null, preisVertrauen
   if (vorschlag != null && Number.isFinite(vorschlag) && vorschlag >= 0) {
     if (preisVertrauen || vorschlag === normal || vorschlag === solo) preis = vorschlag;
   }
-  return { art: "einzel", ...meta, buchung, gutschein, kurse, kurs: { ...kurs, preis }, buchungId: erste.id };
+  // Von Karo beim Nachsenden ausdrücklich gesetzter Preis: kein Code mehr anwenden.
+  if (preisVertrauen && vorschlag != null) {
+    return { art: "einzel", ...meta, buchung, gutschein, rabatt: null, kurse, kurs: { ...kurs, preis }, buchungId: erste.id };
+  }
+  const istSolo = preis === solo && solo !== normal;
+  // Kombi-Wunsch (10 € auf den Zusatzkurs) gegen den Code: der günstigere gilt.
+  const kombiWunschPreis =
+    buchung.zusatzfelder.kombiWunsch && buchung.zusatzfelder.kombiPreisGeschaetzt != null
+      ? Number(buchung.zusatzfelder.kombiPreisGeschaetzt)
+      : null;
+  const ohneCode = kombiWunschPreis != null && kombiWunschPreis < preis ? kombiWunschPreis : preis;
+  const ergebnis = rabattInfo(ohneCode, codeBasisEinzel(kurs, istSolo));
+  // Greift der Code, ist der Kombi-Wunsch erledigt: Code-Preis ist final.
+  const endpreis = ergebnis.rabatt?.angewendet ? ergebnis.preis : preis;
+  return { art: "einzel", ...meta, buchung, gutschein, rabatt: ergebnis.rabatt, kurse, kurs: { ...kurs, preis: endpreis }, buchungId: erste.id };
+}
+
+// Rabatt-Hinweis für die Teilnehmerin (leer, wenn kein Code eingegeben wurde)
+function rabattHtmlTeilnehmerin(rabatt) {
+  if (!rabatt) return "";
+  if (!rabatt.gueltig) {
+    const grund = (RABATT_HINWEISE[rabatt.status] || RABATT_HINWEISE.unbekannt).split(". Du kannst")[0].replace(/\.$/, "");
+    return infoBox(`Deinen Rabattcode <strong>${escapeHtml(rabatt.eingabe)}</strong> konnte ich leider nicht berücksichtigen: ${escapeHtml(grund)}. Es gilt der reguläre Preis.`);
+  }
+  if (!rabatt.angewendet) {
+    return infoBox(`Dein Rabattcode <strong>${escapeHtml(rabatt.code)}</strong> ist gültig, Dein Kombi- bzw. Paketpreis ist aber schon günstiger. Deshalb gilt der günstigere Preis, beides zusammen geht leider nicht.`);
+  }
+  return infoBox(`Mit Deinem Rabattcode <strong>${escapeHtml(rabatt.code)}</strong> (${formatPreis(rabatt.prozent)} %) sparst Du <strong>${formatPreis(rabatt.betrag)} €</strong>. Deine Kursgebühr unten ist schon reduziert.`);
+}
+
+// Rabatt-Zeile für Karos Benachrichtigung
+function rabattZeileAdmin(rabatt) {
+  if (!rabatt) return "";
+  if (!rabatt.gueltig) return `eingegeben: ${escapeHtml(rabatt.eingabe)} – nicht gültig (${escapeHtml(rabatt.status)}), regulärer Preis`;
+  if (!rabatt.angewendet) return `${escapeHtml(rabatt.code)} (${formatPreis(rabatt.prozent)} %) – nicht angewendet, Kombi-/Paketpreis war günstiger`;
+  return `${escapeHtml(rabatt.code)} (${formatPreis(rabatt.prozent)} %) – minus ${formatPreis(rabatt.betrag)} € (statt ${formatPreis(rabatt.preisOhneCode)} €)`;
+}
+
+// Speichert Endpreis und Rabatt in den Buchungszeilen (Service-Key).
+async function speicherePreis(daten) {
+  const preis = daten.art === "paket" ? daten.paket.preis : daten.kurs.preis;
+  const update = { preis_berechnet: Number(preis) };
+  if (daten.rabatt?.gueltig) update.rabatt_betrag = daten.rabatt.angewendet ? Number(daten.rabatt.betrag) : 0;
+  const { error } = await supabaseAdmin.from("buchungen").update(update).in("id", daten.zeilenIds);
+  if (error) console.error("[send-booking-emails] Preis speichern:", error.message);
 }
 
 // Baut und verschickt beide Mails. empfaenger: "beide" | "teilnehmerin" | "karo".
@@ -517,6 +580,7 @@ async function sendeBuchungsMails(daten, { empfaenger = "beide", schluessel }) {
       kalenderHtml: kalenderBlockHtml(kurse.map((k) => k.id)),
       wiederkehrerin,
       mehrereKurse: true,
+      zusatzHtml: rabattHtmlTeilnehmerin(daten.rabatt),
     });
     teilnehmerin = { subject: `Deine Anmeldung: ${name}`, html };
 
@@ -552,6 +616,7 @@ async function sendeBuchungsMails(daten, { empfaenger = "beide", schluessel }) {
             ${zeile(escapeHtml(bezeichnung), escapeHtml(name))}
             ${zeile("Wann", wannTextPaket)}
             ${zeile("Preis", `${preis} €`)}
+            ${zeile("Rabattcode", rabattZeileAdmin(daten.rabatt))}
             ${zeile("Mit", "Karoline Hartwig")}
           </table>
           <hr style="border:none;border-top:1px solid #eee;margin:8px 20px;"/>
@@ -596,10 +661,13 @@ async function sendeBuchungsMails(daten, { empfaenger = "beide", schluessel }) {
     // vorgesehene Preis steht in der Buchung (kombiPreisGeschaetzt).
     // Automatisch ENDGÜLTIG bestätigt wird er nur, wenn sich der Name in einer
     // anderen bestehenden Buchung findet - sonst prüft Karo von Hand.
+    // Greift ein Rabattcode, ist der Code-Preis final und der Kombi-Wunsch
+    // braucht keine Prüfung mehr (nicht kombinierbar, der günstigere gilt).
+    const kombiWunschAktiv = Boolean(zusatz.kombiWunsch) && !daten.rabatt?.angewendet;
     const kombiPreisGeschaetzt =
-      zusatz.kombiWunsch && zusatz.kombiPreisGeschaetzt != null ? formatPreis(zusatz.kombiPreisGeschaetzt) : null;
-    const kombiCheck = zusatz.kombiWunsch ? await findeBereitsAngemeldet(buchung.vorname, buchung.nachname, kurs.id) : null;
-    if (zusatz.kombiWunsch && daten.buchungId) {
+      kombiWunschAktiv && zusatz.kombiPreisGeschaetzt != null ? formatPreis(zusatz.kombiPreisGeschaetzt) : null;
+    const kombiCheck = kombiWunschAktiv ? await findeBereitsAngemeldet(buchung.vorname, buchung.nachname, kurs.id) : null;
+    if (kombiWunschAktiv && daten.buchungId) {
       // Ergebnis dauerhaft in der Buchung speichern (best effort).
       await supabaseAdmin
         .from("buchungen")
@@ -618,7 +686,7 @@ async function sendeBuchungsMails(daten, { empfaenger = "beide", schluessel }) {
         : `${formatDatumKurz(kurs.start_datum)}<br/>Jeder Woche am ${wochentagLang} für ${kurs.termine} Mal`;
 
     const verwendungszweck = `${buchung.vorname} ${buchung.nachname} – ${kursBezeichnung}`;
-    const kombiWunschHtml = zusatz.kombiWunsch
+    const kombiWunschHtml = kombiWunschAktiv
       ? infoBox(
           `Du hast angegeben, zu einem anderen Kurs bei Wunderwerk Frau angemeldet zu sein, der im gleichen Zeitraum läuft, und diesen Kurs zusätzlich zu buchen. ${
             kombiCheck?.gefunden
@@ -635,7 +703,7 @@ async function sendeBuchungsMails(daten, { empfaenger = "beide", schluessel }) {
       kurse: [kurs],
       kalenderHtml: kalenderBlockHtml([kurs.id], true),
       wiederkehrerin,
-      zusatzHtml: kombiWunschHtml,
+      zusatzHtml: rabattHtmlTeilnehmerin(daten.rabatt) + kombiWunschHtml,
     });
     teilnehmerin = { subject: `Deine Anmeldung: ${kursBezeichnung}`, html };
 
@@ -646,7 +714,7 @@ async function sendeBuchungsMails(daten, { empfaenger = "beide", schluessel }) {
         zeile("Notfallkontakt Telefon", `<a href="tel:${escapeHtml(zusatz.notfallTel || "")}">${escapeHtml(zusatz.notfallTel || "")}</a>`);
     }
 
-    const kombiWunschInfoHtml = zusatz.kombiWunsch
+    const kombiWunschInfoHtml = kombiWunschAktiv
       ? kombiCheck?.gefunden
         ? `<div style="margin:16px 20px 0;padding:12px 14px;background:#e6f2e9;border:1px solid #a9d4b5;border-radius:6px;font-size:13px;color:#2f5c3d;">✅ Kombi-Wunsch automatisch bestätigt: Name wurde in einer Buchung${kombiCheck.kursLabel ? ` von <strong>${escapeHtml(kombiCheck.kursLabel)}</strong>` : ""} gefunden. Preis für den Zusatzkurs (10 € Rabatt bereits eingerechnet): <strong>${kombiPreisGeschaetzt ?? "?"} €</strong>. Keine weitere Prüfung nötig, Teilnehmerin wurde bereits informiert.</div>`
         : `<div style="margin:16px 20px 0;padding:12px 14px;background:#fdf0d5;border:2px solid #e05d5d;border-radius:6px;font-size:13px;color:#6b1e1e;">❗ Kombi-Wunsch NICHT automatisch bestätigt: Der Name wurde in keiner anderen bestehenden Buchung gefunden. Bitte manuell prüfen (Tippfehler? anderer Name? tatsächlich nicht angemeldet?) und der Teilnehmerin Bescheid geben. Vorgesehener Preis: <strong>${kombiPreisGeschaetzt ?? "?"} €</strong>.</div>`
@@ -668,6 +736,7 @@ async function sendeBuchungsMails(daten, { empfaenger = "beide", schluessel }) {
           ${zeile("Wann", wannText)}
           ${zeile("Uhrzeit", kurs.uhrzeit ? `${kurs.uhrzeit} - ${uhrzeitEnde}` : "")}
           ${zeile("Preis", `${preis} €`)}
+          ${zeile("Rabattcode", rabattZeileAdmin(daten.rabatt))}
           ${zeile("Mit", "Karoline Hartwig")}
         </table>
         <hr style="border:none;border-top:1px solid #eee;margin:8px 20px;"/>
@@ -683,7 +752,7 @@ async function sendeBuchungsMails(daten, { empfaenger = "beide", schluessel }) {
     const namePrefix = kontaktNamePrefix([kurs]);
     admin = {
       subject: `${
-        zusatz.kombiWunsch ? (kombiCheck?.gefunden ? "✅ Kombi-Wunsch bestätigt: " : "❗ Kombi-Wunsch prüfen: ") : ""
+        kombiWunschAktiv ? (kombiCheck?.gefunden ? "✅ Kombi-Wunsch bestätigt: " : "❗ Kombi-Wunsch prüfen: ") : ""
       }${wiederkehrerinPrefix}${buchung.vorname} ${buchung.nachname} Kurstermin ${kursBezeichnung}`,
       html: adminHtml,
       attachments: [
@@ -811,6 +880,7 @@ export default async (req) => {
       if (!zeilen) return json({ error: "Buchung nicht gefunden" }, 404);
       const empfaenger = ["beide", "teilnehmerin", "karo"].includes(body.empfaenger) ? body.empfaenger : "beide";
       const daten = await bereiteBuchungAuf(zeilen, { preisVorschlag: body.preis ?? null, preisVertrauen: true });
+      if (zeilen.every((z) => z.preis_berechnet == null) || body.preis != null) await speicherePreis(daten);
       const ergebnis = await sendeBuchungsMails(daten, { empfaenger });
       if (ergebnis.gesendet.length > 0) {
         await supabaseAdmin
@@ -864,6 +934,7 @@ export default async (req) => {
 
     const preisVorschlag = body?.paket ? null : body?.kurs?.preis ?? null;
     const daten = await bereiteBuchungAuf(zeilen, { preisVorschlag, preisVertrauen: false });
+    await speicherePreis(daten);
     const ergebnis = await sendeBuchungsMails(daten, { empfaenger: "beide", schluessel: `buchung-${ids.join("-")}` });
 
     // Ging gar nichts raus, Markierung zurücksetzen - dann taucht die Buchung
