@@ -234,8 +234,8 @@ export default function CourseCard({ course, siblingCourses, alleKurse = [], onU
 
     let warnung =
       count > 0
-        ? `Dieser Kurs hat noch ${count} Anmeldung(en). Beim Löschen werden diese Anmeldungen unwiderruflich mitgelöscht. Kurs "${course.name}" trotzdem löschen?`
-        : `Kurs "${course.name}" wirklich löschen? Das kann nicht rückgängig gemacht werden.`
+        ? `Dieser Kurs hat noch ${count} Anmeldung(en). Beim Löschen werden diese Anmeldungen mitgelöscht (eine Kopie bleibt im Papierkorb). Kurs "${course.name}" trotzdem löschen?`
+        : `Kurs "${course.name}" wirklich löschen? Eine Kopie bleibt im Papierkorb und kann wiederhergestellt werden.`
 
     if (betroffenePakete && betroffenePakete.length > 0) {
       const namen = betroffenePakete.map((p) => p.name).join(', ')
@@ -377,10 +377,21 @@ export default function CourseCard({ course, siblingCourses, alleKurse = [], onU
                   <>
                     {' '}🎟️ Gutschein{p.gutschein_betrag != null ? ` (${p.gutschein_betrag}€)` : ''}
                     {p.gutschein_foto_url && (
-                      <> · <a href={p.gutschein_foto_url} target="_blank" rel="noreferrer">Foto</a></>
+                      <> · <a href={p.gutschein_foto_url}>Foto</a></>
                     )}
                   </>
                 )}
+                {p.rabatt_code_eingabe && (
+                  <>
+                    {' '}· Code {p.rabatt_code || p.rabatt_code_eingabe}
+                    {p.rabatt_code
+                      ? (p.rabatt_betrag > 0
+                          ? ` (${Number(p.rabatt_prozent)} %, −${Number(p.rabatt_betrag)} €)`
+                          : p.rabatt_betrag === 0 ? ' (nicht angewendet, Kombi günstiger)' : ` (${Number(p.rabatt_prozent)} %)`)
+                      : ` (ungültig: ${p.rabatt_status || '?'})`}
+                  </>
+                )}
+                {p.preis_berechnet != null && <>{' '}· {Number(p.preis_berechnet)} €</>}
                 {p.zusatzfelder?.kombiWunsch && (
                   <>
                     {' '}🔗 Kombi-Wunsch (

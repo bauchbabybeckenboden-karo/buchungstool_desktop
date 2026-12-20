@@ -51,6 +51,14 @@ export default function AlleKurse() {
             <i className={`ti ti-arrow-right ${styles.termineArrow}`} />
           </Link>
         ))}
+        <Link to="/kurse/achtsamzeit" className={styles.termineBox} style={{ textDecoration: 'none' }}>
+          <i className={`ti ti-heart ${styles.termineIcon}`} />
+          <div className={styles.termineTextGroup}>
+            <p className={`${styles.termineText} ${styles.termineTextBold}`}>AchtsamZeit – Eure We-time</p>
+            <p className={styles.termineText}>Euer eigener Termin für bis zu 6 Personen</p>
+          </div>
+          <i className={`ti ti-arrow-right ${styles.termineArrow}`} />
+        </Link>
       </div>
     </div>
   )

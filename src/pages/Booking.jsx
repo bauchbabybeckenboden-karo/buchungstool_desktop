@@ -1,9 +1,10 @@
 import { Fragment, useEffect, useState } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
 import styles from './Booking.module.css'
+import { AgbLink, AgbRahmen } from '../components/AgbBox.jsx'
 import { getCourseTypeBySlug } from '../courseTypes.js'
 import { supabase } from '../supabase.js'
-import { reduzierterPreis, effektiverGrundpreis, vergangeneTermine, einzelPreis, kombiPreis, istQuereinstieg, offeneTermine, QUEREINSTIEG_PREIS_PRO_STUNDE } from '../pricing.js'
+import { reduzierterPreis, effektiverGrundpreis, vergangeneTermine, einzelPreis, kombiPreis, istQuereinstieg, offeneTermine, QUEREINSTIEG_PREIS_PRO_STUNDE, rabattAnwenden, codeBasisEinzel, codeBasisKombi, codeBasisPaket, RABATT_HINWEISE } from '../pricing.js'
 
 function formatDatumDE(isoDatum) {
   if (!isoDatum) return ''
@@ -480,6 +481,45 @@ function KombiWunschSection({ values, onChange, kombiWunschPreis, normalPreis })
 // Ankreuzen erscheinen Betragsfeld + Foto-Upload sowie Karos Hinweistext
 // mit Überweisungsanleitung. Das Foto landet direkt in der Buchung
 // (Supabase Storage), keine zusätzliche Mail von der Teilnehmerin nötig.
+// Rabattcode (optional). Geprüft wird beim Verlassen des Feldes oder per
+// Knopf; ein ungültiger Code verhindert die Buchung nie.
+function RabattcodeSection({ wert, onChange, onPruefen, pruefend, ergebnis, rechnung }) {
+  let hinweis = null
+  if (ergebnis && !ergebnis.gueltig) {
+    hinweis = ergebnis.status === 'fehler'
+      ? 'Der Code konnte gerade nicht geprüft werden. Du kannst trotzdem buchen, ich prüfe ihn dann von Hand.'
+      : RABATT_HINWEISE[ergebnis.status] || RABATT_HINWEISE.unbekannt
+  } else if (ergebnis?.gueltig && rechnung) {
+    hinweis = rechnung.codeAngewendet
+      ? `Dein Code gilt: ${Number(ergebnis.prozent).toLocaleString('de-DE')} % Rabatt. Dein Preis: €${rechnung.preis}.`
+      : 'Dein Code gilt, aber Dein Kombi- bzw. Paketpreis ist schon günstiger. Es bleibt beim günstigeren Preis, beides zusammen geht leider nicht.'
+  }
+  return (
+    <div className={styles.section}>
+      <h3>Rabattcode (optional)</h3>
+      <div className={styles.row}>
+        <div className={styles.group}>
+          <input
+            type="text"
+            maxLength={40}
+            autoCapitalize="characters"
+            autoComplete="off"
+            value={wert}
+            onChange={(e) => onChange(e.target.value)}
+            onBlur={() => { if (wert.trim()) onPruefen() }}
+          />
+        </div>
+        <div className={styles.group}>
+          <button type="button" onClick={onPruefen} disabled={pruefend || !wert.trim()}>
+            {pruefend ? 'Wird geprüft …' : 'Code prüfen'}
+          </button>
+        </div>
+      </div>
+      {hinweis && <p className={styles.termineText}>{hinweis}</p>}
+    </div>
+  )
+}
+
 function GutscheinSection({ values, onChange, foto, onFotoChange, kursbetrag }) {
   return (
     <div className={styles.section}>
@@ -562,10 +602,18 @@ export default function Booking() {
   const [selectedId, setSelectedId] = useState('')
   const [selectedPaketId, setSelectedPaketId] = useState('')
   const [general, setGeneral] = useState(initialGeneral)
+  const [agbOffen, setAgbOffen] = useState(false)
   const [extra, setExtra] = useState({})
   const [gutschein, setGutschein] = useState(initialGutschein)
   const [gutscheinFoto, setGutscheinFoto] = useState(null)
   const [submitting, setSubmitting] = useState(false)
+  // Rabattcode: Eingabe + Ergebnis der Prüfung durch die Datenbank
+  // (rabattcode_pruefen). Das Ergebnis gilt nur für genau die Kombination
+  // aus Code, Kurs(en) und E-Mail, für die geprüft wurde (pruefSchluessel).
+  // Beim Absenden prüft der Server ohnehin noch einmal selbst.
+  const [rabattEingabe, setRabattEingabe] = useState('')
+  const [rabattErgebnis, setRabattErgebnis] = useState(null) // { schluessel, gueltig, prozent, status }
+  const [rabattPruefend, setRabattPruefend] = useState(false)
   const [submitError, setSubmitError] = useState(null)
   const [submitted, setSubmitted] = useState(false)
   // Karten-Verfügbarkeit (null = unbekannt oder keine Karte für diese Kursart)
@@ -815,6 +863,45 @@ export default function Booking() {
   // ist, passiert serverseitig beim Mailversand (send-booking-emails.mjs).
   const kombiWunschPreis = zeigeKombiWunsch ? Math.max(0, Math.ceil(effektivPreisKurs) - 10) : null
 
+  // Rabattcode: für welche Kurse wird geprüft, und welcher Preis ergibt sich?
+  // Gleiche Rechnung wie auf dem Server (send-booking-emails.mjs, pricing.js).
+  const rabattKursIds = selectedPaket
+    ? [selectedPaket.kurs1.id, selectedPaket.kurs2.id]
+    : selectedCourse
+      ? (selectedPartner ? [selectedCourse.id, selectedPartner.id] : [selectedCourse.id])
+      : []
+  const pruefSchluessel = `${rabattEingabe.trim().toUpperCase()}|${rabattKursIds.join(',')}|${general.email.trim().toLowerCase()}`
+  const rabattAktuell = rabattErgebnis && rabattErgebnis.schluessel === pruefSchluessel ? rabattErgebnis : null
+  let rabattRechnung = null
+  if (rabattAktuell?.gueltig) {
+    if (selectedPaket) {
+      rabattRechnung = rabattAnwenden({ preisOhneCode: effektivPreisPaket, basisFuerCode: codeBasisPaket(selectedPaket.kurs1, selectedPaket.kurs2), prozent: rabattAktuell.prozent })
+    } else if (selectedCourse && selectedPartner) {
+      rabattRechnung = rabattAnwenden({ preisOhneCode: effektivPreisKurs, basisFuerCode: codeBasisKombi(selectedCourse, selectedPartner), prozent: rabattAktuell.prozent })
+    } else if (selectedCourse) {
+      const ohne = zeigeKombiWunsch && extra.kombiWunsch ? kombiWunschPreis : effektivPreisKurs
+      rabattRechnung = rabattAnwenden({ preisOhneCode: ohne, basisFuerCode: codeBasisEinzel(selectedCourse, istSolo), prozent: rabattAktuell.prozent })
+    }
+  }
+
+  async function rabattPruefen() {
+    const code = rabattEingabe.trim()
+    if (!code || rabattKursIds.length === 0) { setRabattErgebnis(null); return }
+    const schluessel = pruefSchluessel
+    setRabattPruefend(true)
+    const { data, error } = await supabase.rpc('rabattcode_pruefen', {
+      p_code: code.slice(0, 40),
+      p_kurs_ids: rabattKursIds,
+      p_email: general.email.trim(),
+    })
+    setRabattPruefend(false)
+    if (error || !data) {
+      setRabattErgebnis({ schluessel, gueltig: false, status: 'fehler' })
+      return
+    }
+    setRabattErgebnis({ schluessel, gueltig: Boolean(data.gueltig), prozent: data.prozent ?? null, status: data.status || '' })
+  }
+
   // Online-Kurse sollen in jeder Liste immer ganz unten stehen, hinter den
   // Präsenzterminen - Array.sort ist stabil, die sonstige Reihenfolge (nach
   // created_at aus der Datenbank-Abfrage) bleibt innerhalb der beiden
@@ -958,6 +1045,9 @@ export default function Booking() {
       hat_gutschein: gutschein.hatGutschein,
       gutschein_betrag: gutschein.hatGutschein ? Number(gutschein.gutscheinBetrag) : null,
       gutschein_foto_url: gutscheinFotoUrl,
+      // Nur die Eingabe - ob der Code gilt, entscheidet die Datenbank
+      // (Trigger buchungen_rabatt_pruefen), den Betrag der Server.
+      rabatt_code_eingabe: rabattEingabe.trim().slice(0, 40) || null,
     }
 
     // Für die Admin-Mail (send-booking-emails.mjs) - dort liegt kein Zugriff
@@ -1119,7 +1209,11 @@ export default function Booking() {
               </div>
             ))}
             <span className={styles.price}>
-              €{effektivPreisPaket} (Paketpreis)
+              {rabattRechnung?.codeAngewendet ? (
+                <>€{rabattRechnung.preis} mit Rabattcode <span className={styles.termineText}>{' '}statt €{effektivPreisPaket} (Paketpreis)</span></>
+              ) : (
+                <>€{effektivPreisPaket} (Paketpreis)</>
+              )}
               {quereinstiegHinweis(selectedPaket.kurs1, selectedPaket.kurs2) && (
                 <span className={styles.termineText}>{quereinstiegHinweis(selectedPaket.kurs1, selectedPaket.kurs2)}</span>
               )}
@@ -1157,7 +1251,15 @@ export default function Booking() {
               </>
             )}
             <span className={styles.price}>
-              {zeigeKombiWunsch && extra.kombiWunsch ? (
+              {rabattRechnung?.codeAngewendet ? (
+                <>
+                  €{rabattRechnung.preis} mit Rabattcode
+                  <span className={styles.termineText}>{' '}statt €{zeigeKombiWunsch && extra.kombiWunsch ? kombiWunschPreis : effektivPreisKurs}</span>
+                  {quereinstiegHinweis(selectedCourse, selectedPartner) && (
+                    <span className={styles.termineText}>{quereinstiegHinweis(selectedCourse, selectedPartner)}</span>
+                  )}
+                </>
+              ) : zeigeKombiWunsch && extra.kombiWunsch ? (
                 'Preis siehe Anmeldung'
               ) : (
                 <>
@@ -1234,11 +1336,12 @@ export default function Booking() {
             <input type="checkbox" id="agb" required checked={general.agb} onChange={(e) => setGeneral({ ...general, agb: e.target.checked })} />
             <label htmlFor="agb">
               Ich habe die{' '}
-              <a href="https://www.bauch-baby-beckenboden.de/agb/" target="_blank" rel="noopener noreferrer">AGB</a>{' '}
+              <AgbLink offen={agbOffen} setOffen={setAgbOffen} />{' '}
               gelesen, insbesondere die Hinweise zu Verbindlichkeit der Buchung und Stornierung, und
               akzeptiere sie *
             </label>
           </div>
+          <AgbRahmen offen={agbOffen} setOffen={setAgbOffen} />
           <div className={styles.checkboxGroup}>
             <input type="checkbox" id="antirassismus" required checked={general.antirassismus} onChange={(e) => setGeneral({ ...general, antirassismus: e.target.checked })} />
             <label htmlFor="antirassismus">
@@ -1247,6 +1350,15 @@ export default function Booking() {
             </label>
           </div>
         </div>
+
+        <RabattcodeSection
+          wert={rabattEingabe}
+          onChange={(v) => setRabattEingabe(v)}
+          onPruefen={rabattPruefen}
+          pruefend={rabattPruefend}
+          ergebnis={rabattAktuell}
+          rechnung={rabattRechnung}
+        />
 
         <GutscheinSection
           values={gutschein}
